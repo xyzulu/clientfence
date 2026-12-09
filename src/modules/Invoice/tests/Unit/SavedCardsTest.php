@@ -668,6 +668,23 @@ test('a client who saved their PayPal account has their PayPal subscriptions can
     expect($cancelled)->toBe(['I-SAVED', 'I-REFUSED']);
 });
 
+test('an imported PayPal card is charged without cancelling PayPal subscriptions', function (): void {
+    $world = savedCardsWorld();
+    savedCardsPaypal($world);
+    $world->db->insert('pay_gateway_customer', ['pay_gateway_id' => 2, 'client_id' => 8, 'test_mode' => 0, 'external_customer_id' => 'paypal-customer', 'saved_cards' => 1, 'default_payment_method' => 'card:CARD-8', 'default_card' => 'PayPal Visa •••• 4242']);
+    $world->db->insert('subscription', ['id' => 1, 'client_id' => 8, 'pay_gateway_id' => 2, 'sid' => 'I-SAVED', 'status' => 'active']);
+    $world->db->insert('invoice', ['id' => 20, 'client_id' => 8, 'gateway_id' => 2, 'status' => 'unpaid', 'approved' => 1, 'due_at' => date('Y-m-d 00:00:00')]);
+    $subscriptions = Mockery::mock();
+    $subscriptions->shouldNotReceive('cancel');
+    $services = $world->di['mod_service'];
+    $world->di['mod_service'] = $world->di->protect(fn (string $mod, string $sub = '') => strtolower($mod) . $sub === 'invoiceSubscription' ? $subscriptions : $services($mod, $sub));
+
+    SavedCards::runDue($world->di);
+
+    expect($world->charged)->toContain(['paypal', 20, 'attempt_1'])
+        ->and($world->db->fetchOne('SELECT status FROM subscription WHERE id = 1'))->toBe('active');
+});
+
 test('the client\'s own Pay now needs a gateway the invoice\'s site offers; a cron charge keeps the saved method\'s gateway', function (): void {
     $world = savedCardsWorld();
     $db = $world->db;
@@ -685,4 +702,69 @@ test('the client\'s own Pay now needs a gateway the invoice\'s site offers; a cr
 
     expect($refused)->toBe(['paid' => false, 'error' => 'Payment method not found'])
         ->and(array_column($world->charged, 0))->toBe([31]);
+});
+
+test('CSV import matches unique emails automatically and name-only matches require staff selection', function (): void {
+    $world = savedCardsWorld();
+    foreach (['first_name', 'last_name', 'email'] as $column) {
+        $world->db->executeStatement("ALTER TABLE client ADD COLUMN $column TEXT");
+    }
+    $world->db->update('client', ['first_name' => 'Jane', 'last_name' => 'Doe', 'email' => 'jane@example.test'], ['id' => 8]);
+    $world->db->update('client', ['first_name' => 'Jane', 'last_name' => 'Doe', 'email' => 'jane2@example.test'], ['id' => 11]);
+    $path = tempnam(sys_get_temp_dir(), 'cf-payment-csv-');
+    file_put_contents($path, "\xEF\xBB\xBFgateway_id,name,email,customer_id,token\n1,Jane Doe,JANE@example.test,cus_8,pm_8\n1,Jane Doe,old@example.test,cus_11,pm_11\n");
+    try {
+        $file = new Symfony\Component\HttpFoundation\File\UploadedFile($path, 'methods.csv', 'text/csv', null, true);
+        $rows = ClientFence\Mod\Invoice\SavedMethodImport::preview($world->di, $file);
+        expect($rows[0]['client_id'])->toBe(8)
+            ->and($rows[1]['client_id'])->toBeNull()
+            ->and(array_column($rows[1]['candidates'], 'id'))->toBe([8, 11]);
+        $world->db->update('client', ['email' => 'jane@example.test'], ['id' => 11]);
+        $duplicate = ClientFence\Mod\Invoice\SavedMethodImport::matches($world->di, 'jane@example.test', 'Jane Doe');
+        expect($duplicate['client_id'])->toBeNull()->and(array_column($duplicate['candidates'], 'id'))->toBe([8, 11]);
+    } finally {
+        unlink($path);
+    }
+});
+
+test('CSV import validates the client, preserves saved methods and prevents customer reuse', function (): void {
+    $world = savedCardsWorld();
+    foreach (['first_name', 'last_name', 'email'] as $column) {
+        $world->db->executeStatement("ALTER TABLE client ADD COLUMN $column TEXT");
+    }
+    $world->db->update('client', ['first_name' => 'Jane', 'last_name' => 'Doe', 'email' => 'jane@example.test'], ['id' => 8]);
+    $adapter = Mockery::mock(Payment_Adapter_Stripe::class);
+    $adapter->allows(['gatewayId' => 1, 'testMode' => false]);
+    $adapter->allows('hasSavedMethod')->andReturn(true, false, false);
+    $adapter->allows('importedCard')->with('cus_import', 'pm_import')->andReturn(['payment_method' => 'pm_import', 'card' => 'Visa •••• 4242']);
+    $world->di['mod_service']('Invoice', 'PayGateway')->allows('getPaymentAdapter')->andReturn($adapter);
+    $row = ['client_id' => 8, 'gateway_id' => 1, 'name' => 'Jane Doe', 'email' => 'jane@example.test', 'customer_reference' => 'cus_import', 'payment_token' => 'pm_import'];
+    expect(fn () => ClientFence\Mod\Invoice\SavedMethodImport::apply($world->di, $row))->toThrow(InformationException::class, 'already has a saved payment method');
+    ClientFence\Mod\Invoice\SavedMethodImport::apply($world->di, $row);
+    expect($world->db->fetchAssociative('SELECT external_customer_id, default_payment_method FROM pay_gateway_customer WHERE client_id = 8 AND pay_gateway_id = 1'))
+        ->toBe(['external_customer_id' => 'cus_import', 'default_payment_method' => 'pm_import'])
+        ->and(fn () => ClientFence\Mod\Invoice\SavedMethodImport::apply($world->di, $row))->toThrow(InformationException::class, 'already has a saved payment method');
+    $world->db->update('client', ['first_name' => 'Another', 'last_name' => 'Person', 'email' => 'other@example.test'], ['id' => 12]);
+    $other = array_replace($row, ['client_id' => 12, 'name' => 'Another Person', 'email' => 'other@example.test']);
+    expect(fn () => ClientFence\Mod\Invoice\SavedMethodImport::apply($world->di, $other))->toThrow(InformationException::class, 'already linked to another client')
+        ->and(fn () => ClientFence\Mod\Invoice\SavedMethodImport::apply($world->di, array_replace($row, ['client_id' => 12])))->toThrow(InformationException::class, 'no longer matches');
+});
+
+test('CSV import accepts a reviewed name match but refuses raw card numbers and unrelated clients', function (): void {
+    $world = savedCardsWorld();
+    foreach (['first_name', 'last_name', 'email'] as $column) {
+        $world->db->executeStatement("ALTER TABLE client ADD COLUMN $column TEXT");
+    }
+    $world->db->update('client', ['first_name' => 'Jane', 'last_name' => 'Doe', 'email' => 'new@example.test'], ['id' => 8]);
+    $world->db->update('client', ['first_name' => 'Other', 'last_name' => 'Client', 'email' => 'other@example.test'], ['id' => 12]);
+    $adapter = Mockery::mock(Payment_Adapter_Stripe::class);
+    $adapter->allows(['gatewayId' => 1, 'testMode' => false]);
+    $adapter->allows('hasSavedMethod')->andReturnFalse();
+    $adapter->allows('importedCard')->with('cus_8', 'pm_8')->andReturn(['payment_method' => 'pm_8', 'card' => 'Visa']);
+    $world->di['mod_service']('Invoice', 'PayGateway')->allows('getPaymentAdapter')->andReturn($adapter);
+    $row = ['client_id' => 8, 'gateway_id' => 1, 'name' => 'Jane Doe', 'email' => 'old@example.test', 'customer_reference' => 'cus_8', 'payment_token' => 'pm_8'];
+    expect(fn () => ClientFence\Mod\Invoice\SavedMethodImport::apply($world->di, array_replace($row, ['client_id' => 12])))->toThrow(InformationException::class, 'no longer matches')
+        ->and(fn () => ClientFence\Mod\Invoice\SavedMethodImport::apply($world->di, array_replace($row, ['payment_token' => '4111-1111-1111-1111'])))->toThrow(InformationException::class, 'Invalid payment import row');
+    ClientFence\Mod\Invoice\SavedMethodImport::apply($world->di, $row);
+    expect($world->db->fetchOne('SELECT default_payment_method FROM pay_gateway_customer WHERE client_id = 8 AND pay_gateway_id = 1'))->toBe('pm_8');
 });

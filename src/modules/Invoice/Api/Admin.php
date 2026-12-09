@@ -19,6 +19,7 @@ use ClientFence\Mod\Invoice\PaymentReversal;
 use ClientFence\Mod\Invoice\Quotes;
 use ClientFence\Mod\Invoice\Receipts;
 use ClientFence\Mod\Invoice\SavedCards;
+use ClientFence\Mod\Invoice\SavedMethodImport;
 use ClientFence\InformationException;
 use ClientFence\PaginationOptions;
 use ClientFence\Validation\Api\RequiredParams;
@@ -1679,6 +1680,39 @@ class Admin extends \ClientFence\Api\AbstractApi
         $di['mod_service']('extension')->hasManagePermission('mod_invoice');
 
         return array_map(static fn (\Model_PayGateway $gateway): array => ['id' => (int) $gateway->id, 'title' => (string) $gateway->name], array_values($di['db']->find('PayGateway', "gateway = 'Stripe' AND enabled = 1 ORDER BY id")));
+    }
+
+    /** Enabled gateways for the saved payment method CSV. */
+    public function card_import_gateways(): array
+    {
+        $di = $this->getDi();
+        $di['mod_service']('extension')->hasManagePermission('mod_invoice');
+        $this->checkPermissions('client', 'view');
+
+        return array_map(static fn (\Model_PayGateway $gateway): array => [
+            'id' => (int) $gateway->id, 'title' => (string) $gateway->name, 'gateway' => (string) $gateway->gateway,
+        ], array_values($di['db']->find('PayGateway', "gateway IN ('Stripe', 'GoCardless', 'PayPalEmail') AND enabled = 1 ORDER BY id")));
+    }
+
+    /** Preview a CSV of existing gateway customer and payment method identifiers. */
+    public function card_import_preview(): array
+    {
+        $di = $this->getDi();
+        $di['mod_service']('extension')->hasManagePermission('mod_invoice');
+        $this->checkPermissions('client', 'view');
+
+        return SavedMethodImport::preview($di, $di['request']->files->get('file'));
+    }
+
+    /** Import one reviewed CSV row, verifying the identifiers with the gateway. */
+    public function card_import_apply($data): bool
+    {
+        $di = $this->getDi();
+        $di['mod_service']('extension')->hasManagePermission('mod_invoice');
+        $this->checkPermissions('client', 'view');
+        SavedMethodImport::apply($di, is_array($data) ? $data : []);
+
+        return true;
     }
 
     /** ClientFence: the saved method an invoice's client is charged to ("Visa •••• 4242 (12/2028)", "PayPal name@example.com"), or null. */

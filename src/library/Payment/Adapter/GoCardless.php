@@ -103,6 +103,36 @@ class Payment_Adapter_GoCardless implements ClientFence\InjectionAwareInterface
         return ClientFence\Mod\Invoice\SavedCards::saved($this->di, $this->gatewayId(), $this->testMode(), $clientId);
     }
 
+    /** Validates an imported mandate and returns its currency and label. */
+    public function importedCard(string $customerId, string $mandateId): array
+    {
+        $reply = $this->call('GET', '/mandates/' . rawurlencode($mandateId));
+        if (isset($reply['http'])) {
+            throw new ClientFence\InformationException('GoCardless could not verify the mandate: :error', [':error' => $this->error($reply)]);
+        }
+        $mandate = $reply['mandates'] ?? [];
+        if (($mandate['id'] ?? '') !== $mandateId || ($mandate['links']['customer'] ?? '') !== $customerId
+            || !in_array($mandate['status'] ?? '', ['active', 'pending_submission', 'submitted'], true)
+            || empty($mandate['links']['customer_bank_account'])) {
+            throw new ClientFence\InformationException('The GoCardless mandate is not usable by this customer.');
+        }
+        $reply = $this->call('GET', '/customer_bank_accounts/' . rawurlencode((string) $mandate['links']['customer_bank_account']));
+        if (isset($reply['http'])) {
+            throw new ClientFence\InformationException('GoCardless could not verify the bank account: :error', [':error' => $this->error($reply)]);
+        }
+        $account = $reply['customer_bank_accounts'] ?? [];
+        $currency = strtoupper((string) ($account['currency'] ?? ''));
+        if (($account['id'] ?? '') !== $mandate['links']['customer_bank_account'] || ($account['links']['customer'] ?? '') !== $customerId
+            || ($account['enabled'] ?? false) !== true || preg_match('/^[A-Z]{3}$/', $currency) !== 1) {
+            throw new ClientFence\InformationException('The GoCardless bank account or currency could not be verified.');
+        }
+
+        return [
+            'payment_method' => $mandateId . ' ' . $currency,
+            'card' => (self::SCHEMES[$mandate['scheme'] ?? ''] ?? __trans('Direct Debit')) . ' ••' . ($account['account_number_ending'] ?? ''),
+        ];
+    }
+
     /** Whether GoCardless signed a webhook body ($signature: its Webhook-Signature header). */
     public function webhookSigned(string $body, string $signature): bool
     {

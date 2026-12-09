@@ -105,6 +105,11 @@ test('only harmless values are kept, at every depth; the parameters are cut to 4
         ->and($long)->toEndWith('...');
 });
 
+test('saved payment import customer references and tokens are hidden from the API log', function (): void {
+    expect(ApiLog::mask(['client_id' => 8, 'gateway_id' => 2, 'customer_reference' => 'CUST-8', 'payment_token' => 'TOKEN-8']))
+        ->toBe(['client_id' => 8, 'gateway_id' => 2, 'customer_reference' => ApiLog::HIDDEN, 'payment_token' => ApiLog::HIDDEN]);
+});
+
 test('the row keeps the caller, status and result, written after the response', function (): void {
     $db = apiLogDb();
     $di = apiLogDi('POST', ['admin' => ['id' => 4]], $db);

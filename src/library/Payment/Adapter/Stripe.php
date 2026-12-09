@@ -2000,6 +2000,42 @@ class Payment_Adapter_Stripe implements ClientFence\InjectionAwareInterface
         return (bool) $this->config['test_mode'];
     }
 
+    /** Validates an imported customer and payment method without modifying Stripe. */
+    public function importedCard(string $customerId, string $paymentMethodId): array
+    {
+        $customer = $this->stripe->customers->retrieve($customerId, []);
+        if (($customer->deleted ?? false) || ($customer->id ?? '') !== $customerId) {
+            throw new ClientFence\InformationException('The Stripe customer was not found.');
+        }
+        $method = null;
+        if ($paymentMethodId === '') {
+            $default = $customer->invoice_settings->default_payment_method ?? null;
+            $paymentMethodId = is_string($default) ? $default : ($default->id ?? '');
+            $method = $paymentMethodId === '' ? null : $this->stripe->paymentMethods->retrieve($paymentMethodId, []);
+            if ($method === null || ($method->type ?? '') !== 'card') {
+                $paymentMethodId = $this->stripe->customers->allPaymentMethods($customerId, ['type' => 'card', 'limit' => 1])->data[0]->id ?? '';
+                $method = null;
+            }
+        }
+        if ($paymentMethodId === '') {
+            throw new ClientFence\InformationException('The Stripe customer has no saved card.');
+        }
+        $method ??= $this->stripe->paymentMethods->retrieve($paymentMethodId, []);
+        if (($method->id ?? '') !== $paymentMethodId || ($method->customer ?? null) !== $customerId || ($method->type ?? '') !== 'card') {
+            throw new ClientFence\InformationException('The Stripe card does not belong to this customer.');
+        }
+
+        return ['payment_method' => $paymentMethodId, 'card' => $this->cardLabel($method)];
+    }
+
+    /** Checks all saved method types, including bank debits that are no longer enabled. */
+    public function hasSavedMethod(int $clientId): bool
+    {
+        $customerId = $this->ownedCustomer($clientId);
+
+        return $customerId !== null && $this->stripe->customers->allPaymentMethods($customerId, ['limit' => 1])->data !== [];
+    }
+
     /** The client's saved cards at Stripe for the Payment methods page: {id, card, default} each. */
     public function cards(int $clientId): array
     {

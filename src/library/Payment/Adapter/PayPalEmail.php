@@ -989,6 +989,22 @@ document.addEventListener('DOMContentLoaded', function() {
         return ClientFence\Mod\Invoice\SavedCards::saved($this->di, $this->gatewayId(), $this->testMode(), $clientId);
     }
 
+    /** Validates a card token imported from this PayPal vault. */
+    public function importedCard(string $customerId, string $tokenId): array
+    {
+        [$status, $body] = $this->rest('GET', '/v3/vault/payment-tokens/' . rawurlencode($tokenId));
+        if ($status !== 200) {
+            throw new ClientFence\InformationException('PayPal could not verify the card: :error', [':error' => $this->restError($body, $status)]);
+        }
+        $card = $body['payment_source']['card'] ?? [];
+        if (($body['id'] ?? '') !== $tokenId || ($body['customer']['id'] ?? '') !== $customerId
+            || empty($card['last_digits']) || empty($card['brand'])) {
+            throw new ClientFence\InformationException('The PayPal card token does not belong to this customer.');
+        }
+
+        return ['payment_method' => 'card:' . $tokenId, 'card' => sprintf('PayPal %s •••• %s', $card['brand'], $card['last_digits'])];
+    }
+
     /** Starts saving a PayPal account on the Payment methods page: {id, url}, the setup token and its approval page. */
     public function vaultSetup(string $returnUrl, string $cancelUrl): array
     {
@@ -1073,13 +1089,17 @@ document.addEventListener('DOMContentLoaded', function() {
      * Charges the client's saved PayPal account for an invoice's balance (the cron or staff). $attempt names the try,
      * so each one is its own idempotent payment. Returns the capture ID; PayPal's refusal throws InformationException.
      */
-    public function chargeSavedCard(Model_Invoice $invoice, string $attempt): string
+    public function chargeSavedCard(Model_Invoice $invoice, string $attempt, bool $byClient = false): string
     {
         $saved = $this->savedCard((int) $invoice->client_id) ?? throw new ClientFence\InformationException('The client has no saved PayPal account.');
+        $method = $saved['payment_method'];
+        $source = str_starts_with($method, 'card:')
+            ? ['card' => ['vault_id' => substr($method, 5), 'stored_credential' => ['payment_initiator' => $byClient ? 'CUSTOMER' : 'MERCHANT', 'payment_type' => 'UNSCHEDULED', 'usage' => 'SUBSEQUENT']]]
+            : ['paypal' => ['vault_id' => $method]];
         [$status, $body] = $this->rest('POST', '/v2/checkout/orders', [
             'intent' => 'CAPTURE',
             'purchase_units' => [$this->purchaseUnit($invoice)],
-            'payment_source' => ['paypal' => ['vault_id' => $saved['payment_method']]],
+            'payment_source' => $source,
         ], ['PayPal-Request-Id' => 'cf-invoice-' . $invoice->id . '-' . $attempt]);
         $capture = $body['purchase_units'][0]['payments']['captures'][0] ?? [];
         if (in_array($status, [200, 201], true) && in_array($capture['status'] ?? '', ['DECLINED', 'FAILED'], true)) {
@@ -1155,6 +1175,8 @@ document.addEventListener('DOMContentLoaded', function() {
 
     private function deleteToken(string $tokenId): void
     {
+        $tokenId = str_starts_with($tokenId, 'card:') ? substr($tokenId, 5) : $tokenId;
+
         try {
             $this->rest('DELETE', '/v3/vault/payment-tokens/' . rawurlencode($tokenId));
         } catch (Throwable $e) {

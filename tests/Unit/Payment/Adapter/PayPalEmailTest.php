@@ -1180,6 +1180,29 @@ test('a saved PayPal account pays the invoice balance with its own request ID pe
     expect(fn () => $declined->chargeSavedCard(paypalVaultInvoice(), 'attempt_1'))->toThrow(ClientFence\InformationException::class, 'PayPal refused the payment: DECLINED');
 });
 
+test('a vaulted PayPal card is verified, charged as a card and removed by its token', function (bool $byClient): void {
+    $db = paypalVaultDb();
+    $card = ['id' => 'CARD-1', 'customer' => ['id' => 'CUST-9'], 'payment_source' => ['card' => ['brand' => 'VISA', 'last_digits' => '1234']]];
+    $paid = [201, ['purchase_units' => [['payments' => ['captures' => [['id' => 'CAPTURE-1', 'status' => 'COMPLETED']]]]]]];
+    $adapter = paypalVaultAdapter(PAYPAL_TOKEN + [
+        'GET /v3/vault/payment-tokens/CARD-1' => [200, $card],
+        'POST /v2/checkout/orders' => $paid,
+        'DELETE /v3/vault/payment-tokens/CARD-1' => [204, []],
+    ], $calls, $db, paypalVaultInvoices());
+    $method = $adapter->importedCard('CUST-9', 'CARD-1');
+    expect($method)->toBe(['payment_method' => 'card:CARD-1', 'card' => 'PayPal VISA •••• 1234'])
+        ->and(fn () => $adapter->importedCard('CUST-10', 'CARD-1'))->toThrow(ClientFence\InformationException::class);
+    ClientFence\Mod\Invoice\SavedCards::remember($adapter->getDi(), 2, true, 9, 'CUST-9', $method['payment_method'], $method['card']);
+    $adapter->chargeSavedCard(paypalVaultInvoice(), 'attempt_1', $byClient);
+    $order = array_values(array_filter($calls, fn (array $call): bool => $call[1] === '/v2/checkout/orders'))[0];
+    expect($order[2]['payment_source'])->toBe(['card' => ['vault_id' => 'CARD-1', 'stored_credential' => [
+        'payment_initiator' => $byClient ? 'CUSTOMER' : 'MERCHANT', 'payment_type' => 'UNSCHEDULED', 'usage' => 'SUBSEQUENT',
+    ]]]);
+    $adapter->vaultRemove(9);
+    expect($calls[array_key_last($calls)][1])->toBe('/v3/vault/payment-tokens/CARD-1')
+        ->and($adapter->savedCard(9))->toBeNull();
+})->with([false, true]);
+
 test('a REST payment is read back from PayPal and pays only an invoice made here', function (string $customId, string $status, ?string $error, bool $processed = false): void {
     $capture = ['id' => 'CAPTURE-1', 'status' => $status, 'custom_id' => $customId, 'amount' => ['value' => '12.50', 'currency_code' => 'USD']];
     $invoices = paypalVaultInvoices();

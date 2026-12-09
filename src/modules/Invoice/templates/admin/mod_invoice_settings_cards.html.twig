@@ -59,6 +59,30 @@
 			<div class="form-text" role="status" data-cf-card-find-status></div>
 		</div>
 	</div>
+	{% if has_permission('invoice', 'manage_settings') and has_permission('client', 'view') %}
+	{% set import_gateways = admin.invoice_card_import_gateways() %}
+	<div class="clientfence-setting" data-cf-method-import>
+		<div class="clientfence-setting-label">
+			<span class="form-label">{{ 'Import saved payment methods from CSV'|trans }}</span>
+			<p class="clientfence-setting-hint">{{ 'Use the columns gateway_id, name, email, customer_id, token. One Stripe card, PayPal vaulted card or GoCardless mandate per row. Use gateway customer and payment method IDs, never card or bank account numbers. For Stripe only, the token may be empty: the default or newest saved card is used.'|trans }}</p>
+			<p class="clientfence-setting-hint">{{ 'A unique email matches automatically; name matches require review. Clients with any saved method are skipped. Imported methods may be charged automatically. Only import methods whose owners authorised future charges.'|trans }}</p>
+			<p class="clientfence-setting-hint">{{ 'Enabled gateway IDs:'|trans }} {% for gateway in import_gateways %}{{ gateway.id }}: {{ gateway.title }} ({{ gateway.gateway }}){% if not loop.last %}; {% endif %}{% else %}{{ 'None'|trans }}{% endfor %}</p>
+		</div>
+		<form data-cf-import-form>
+			<label class="form-label" for="method-import-file">{{ 'CSV file'|trans }}</label>
+			<input id="method-import-file" name="file" type="file" class="form-control mb-2" accept=".csv,text/csv" required>
+			<button class="btn btn-outline-primary" type="submit">{{ 'Review CSV'|trans }}</button>
+		</form>
+		<div class="table-responsive mt-3" data-cf-import-results hidden>
+			<table class="table">
+				<thead><tr><th>{{ 'Name'|trans }}</th><th>{{ 'Email'|trans }}</th><th>{{ 'Gateway ID'|trans }}</th><th>{{ 'Client'|trans }}</th><th>{{ 'Result'|trans }}</th></tr></thead>
+				<tbody></tbody>
+			</table>
+			<button class="btn btn-primary" type="button" data-cf-import-apply>{{ 'Import selected methods'|trans }}</button>
+		</div>
+		<div class="form-text" role="status" data-cf-import-status></div>
+	</div>
+	{% endif %}
 </div>
 <script nonce="{{ csp_nonce }}">
 	// ClientFence: runs invoice/card_find 25 clients at a time until every client was checked.
@@ -84,4 +108,91 @@
 		button.disabled = false;
 		if (gateway) gateway.disabled = false;
 	});
+
+	(() => {
+		const box = document.querySelector('[data-cf-method-import]');
+		if (!box) return;
+		const form = box.querySelector('[data-cf-import-form]');
+		const result = box.querySelector('[data-cf-import-results]');
+		const body = result.querySelector('tbody');
+		const apply = box.querySelector('[data-cf-import-apply]');
+		const status = box.querySelector('[data-cf-import-status]');
+		const choose = {{ 'Select a client to import'|trans|json_encode|raw }};
+		const noMatch = {{ 'No matching client'|trans|json_encode|raw }};
+		const imported = {{ 'Imported'|trans|json_encode|raw }};
+		const skipped = {{ 'Not selected'|trans|json_encode|raw }};
+		let rows = [];
+		const post = (path, data) => new Promise((resolve, reject) => ClientFence.api.admin.post(path, data, resolve, reject));
+		form.addEventListener('submit', async (event) => {
+			event.preventDefault();
+			form.querySelector('button').disabled = true;
+			result.hidden = true;
+			body.replaceChildren();
+			status.textContent = '';
+			try {
+				rows = await post('invoice/card_import_preview', new FormData(form));
+				for (const row of rows) {
+					const tr = document.createElement('tr');
+					for (const value of [row.name, row.email, row.gateway_id]) {
+						const td = document.createElement('td');
+						td.textContent = value;
+						tr.append(td);
+					}
+					const cell = document.createElement('td');
+					if (row.client_id) {
+						const label = document.createElement('label');
+						const check = document.createElement('input');
+						check.type = 'checkbox';
+						check.checked = true;
+						check.value = row.client_id;
+						label.append(check, document.createTextNode(' ' + row.client_name + ' (#' + row.client_id + ')'));
+						cell.append(label);
+					} else if (row.candidates.length) {
+						const select = document.createElement('select');
+						select.className = 'form-select';
+						select.add(new Option(choose, ''));
+						for (const client of row.candidates) select.add(new Option(client.name + ' (' + client.email + ', #' + client.id + ')', client.id));
+						cell.append(select);
+					} else {
+						cell.textContent = noMatch;
+					}
+					tr.append(cell, document.createElement('td'));
+					body.append(tr);
+				}
+				result.hidden = false;
+				apply.disabled = false;
+			} catch (error) {
+				ClientFence.message(error?.message || String(error), 'error');
+			} finally {
+				form.querySelector('button').disabled = false;
+			}
+		});
+		apply.addEventListener('click', async () => {
+			apply.disabled = true;
+			form.querySelector('button').disabled = true;
+			let count = 0, failed = 0;
+			for (const [index, tr] of Array.from(body.rows).entries()) {
+				const input = tr.cells[3].querySelector('input, select');
+				if (input?.disabled) continue;
+				const client = input && (input.type !== 'checkbox' || input.checked) ? input.value : '';
+				if (!client) {
+					tr.cells[4].textContent = skipped;
+					continue;
+				}
+				const row = rows[index];
+				try {
+					await post('invoice/card_import_apply', {client_id: client, gateway_id: row.gateway_id, name: row.name, email: row.email, customer_reference: row.customer_id, payment_token: row.token});
+					tr.cells[4].textContent = imported;
+					input.disabled = true;
+					count++;
+				} catch (error) {
+					tr.cells[4].textContent = error?.message || String(error);
+					failed++;
+				}
+			}
+			status.textContent = {{ 'Imported :count; failed :failed.'|trans|json_encode|raw }}.replace(':count', count).replace(':failed', failed);
+			apply.disabled = false;
+			form.querySelector('button').disabled = false;
+		});
+	})();
 </script>

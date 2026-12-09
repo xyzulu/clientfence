@@ -289,7 +289,7 @@ final class SavedCards
             "SELECT s.id FROM subscription s JOIN pay_gateway_customer g ON g.client_id = s.client_id AND g.pay_gateway_id = s.pay_gateway_id AND g.test_mode = ?
                JOIN client cl ON cl.id = s.client_id AND cl.auto_charge = 1
               WHERE s.pay_gateway_id = ? AND s.status = 'active' AND s.sid IS NOT NULL AND s.sid <> '' AND g.saved_cards = 1
-                AND g.default_payment_method IS NOT NULL AND g.default_payment_method <> ''
+                AND g.default_payment_method IS NOT NULL AND g.default_payment_method <> '' AND g.default_payment_method NOT LIKE 'card:%'
                 AND (s.updated_at IS NULL OR s.updated_at < ?)",
             // A subscription PayPal refused to cancel is tried again a day later, not every cron run.
             [(int) $paypal->testMode(), $paypal->gatewayId(), date('Y-m-d H:i:s', strtotime('-1 day'))]
@@ -370,7 +370,9 @@ final class SavedCards
             $card = (string) ($adapter->savedCard((int) $invoice->client_id)['card'] ?? '');
 
             try {
-                $charge = static fn (): string => $adapter->chargeSavedCard($invoice, $byStaff ? 'staff_' . time() : 'attempt_' . ($attempt + 1));
+                $charge = static fn (): string => $adapter instanceof \Payment_Adapter_PayPalEmail
+                    ? $adapter->chargeSavedCard($invoice, $byStaff ? 'staff_' . time() : 'attempt_' . ($attempt + 1), $byClient)
+                    : $adapter->chargeSavedCard($invoice, $byStaff ? 'staff_' . time() : 'attempt_' . ($attempt + 1));
                 // The client's own Pay now stays where the payer is; cron and staff charge on the invoice's site (ClientFence\Site::on()).
                 $paymentId = $byClient ? $charge() : \ClientFence\Site::on($di, 'invoice', (int) $invoice->id, $charge);
             } catch (\Throwable $e) {

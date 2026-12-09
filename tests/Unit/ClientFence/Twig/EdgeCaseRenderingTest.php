@@ -101,6 +101,22 @@ function edgeCaseCartCurrency(): array
     ];
 }
 
+test('saved payment import renders the CSV instructions and enabled gateway IDs for permitted staff', function (): void {
+    $html = (new StrictTemplateRenderer())->renderTemplate(
+        PATH_MODS . '/Invoice/templates/admin/mod_invoice_settings_cards.html.twig',
+        ['app_area' => 'admin', 'admin' => edgeCaseAdmin([
+            'extension_config_get' => [],
+            'invoice_card_find_gateways' => [],
+            'invoice_card_import_gateways' => [['id' => 3, 'title' => 'Direct Debit', 'gateway' => 'GoCardless']],
+        ])],
+        hasPermission: static fn (): bool => true,
+    );
+    expect($html)->toContain('gateway_id, name, email, customer_id, token')
+        ->toContain('3: Direct Debit (GoCardless)')
+        ->toContain('invoice/card_import_preview')
+        ->toContain('invoice/card_import_apply');
+});
+
 test('hosting order form collects a required domain transfer code', function (): void {
     $html = (new StrictTemplateRenderer())->renderTemplate(
         PATH_MODS . '/Servicehosting/templates/client/mod_servicehosting_order_form.html.twig',

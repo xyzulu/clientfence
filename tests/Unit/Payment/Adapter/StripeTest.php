@@ -3217,6 +3217,31 @@ describe('saved cards', function (): void {
         $this->invoice->buyer_email = 'client@example.com';
     });
 
+    test('an imported Stripe card must belong to the supplied customer', function (): void {
+        $this->stripe->customers = Mockery::mock();
+        $this->stripe->customers->allows('retrieve')->with('cus_9', [])->andReturn((object) ['id' => 'cus_9']);
+        expect($this->adapter->importedCard('cus_9', 'pm_1'))->toMatchArray(['payment_method' => 'pm_1', 'card' => 'Visa •••• 4242 (03/2030)'])
+            ->and(fn () => $this->adapter->importedCard('cus_9', 'pm_unattached'))->toThrow(ClientFence\InformationException::class);
+    });
+
+    test('a Stripe customer without an explicit token uses its default or newest card', function (bool $hasDefault): void {
+        $this->stripe->customers = Mockery::mock();
+        $this->stripe->customers->allows('retrieve')->with('cus_9', [])->andReturn((object) [
+            'id' => 'cus_9', 'invoice_settings' => (object) ['default_payment_method' => $hasDefault ? 'pm_default' : null],
+        ]);
+        if (!$hasDefault) {
+            $this->stripe->customers->allows('allPaymentMethods')->with('cus_9', ['type' => 'card', 'limit' => 1])->andReturn((object) ['data' => [(object) ['id' => 'pm_newest']]]);
+        }
+        expect($this->adapter->importedCard('cus_9', '')['payment_method'])->toBe($hasDefault ? 'pm_default' : 'pm_newest');
+    })->with([true, false]);
+
+    test('checking for existing Stripe methods includes disabled bank debit types', function (): void {
+        $this->stripe->customers = Mockery::mock();
+        $this->stripe->customers->allows('allPaymentMethods')->with('cus_9', ['limit' => 1])
+            ->andReturn((object) ['data' => [(object) ['type' => 'sepa_debit']]]);
+        expect($this->adapter->hasSavedMethod(9))->toBeTrue();
+    });
+
     test('a card is kept only when the client chose to save it, and stays the default until changed', function (): void {
         $paid = ['status' => 'succeeded', 'customer' => 'cus_9', 'payment_method' => 'pm_1'];
         invokePrivateMethod($this->adapter, 'rememberPaidCard', [(object) $paid, 9]);

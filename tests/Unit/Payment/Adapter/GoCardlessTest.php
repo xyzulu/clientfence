@@ -106,6 +106,18 @@ function gcSaved(Connection $db): ?string
     return $value === false ? null : $value;
 }
 
+test('imported GoCardless mandates must belong to the supplied customer and be usable', function (): void {
+    $mandate = ['id' => 'MD2', 'status' => 'active', 'scheme' => 'bacs', 'links' => ['customer' => 'CU2', 'customer_bank_account' => 'BA2']];
+    $account = ['id' => 'BA2', 'enabled' => true, 'currency' => 'GBP', 'account_number_ending' => '1234', 'links' => ['customer' => 'CU2']];
+    $world = gcWorld(['GET /mandates/MD2' => ['mandates' => $mandate], 'GET /customer_bank_accounts/BA2' => ['customer_bank_accounts' => $account]]);
+    expect($world->adapter->importedCard('CU2', 'MD2'))->toBe(['payment_method' => 'MD2 GBP', 'card' => 'Bacs Direct Debit ••1234'])
+        ->and(fn () => $world->adapter->importedCard('CU3', 'MD2'))->toThrow(ClientFence\InformationException::class);
+    $cancelled = gcWorld(['GET /mandates/MD2' => ['mandates' => ['status' => 'cancelled'] + array_diff_key($mandate, ['status' => true])]]);
+    expect(fn () => $cancelled->adapter->importedCard('CU2', 'MD2'))->toThrow(ClientFence\InformationException::class);
+    $wrongAccount = gcWorld(['GET /mandates/MD2' => ['mandates' => $mandate], 'GET /customer_bank_accounts/BA2' => ['customer_bank_accounts' => array_replace($account, ['links' => ['customer' => 'CU3']])]]);
+    expect(fn () => $wrongAccount->adapter->importedCard('CU2', 'MD2'))->toThrow(ClientFence\InformationException::class);
+});
+
 /** GoCardless's answer to a payment lookup. */
 function gcPayment(string $status, array $more = []): array
 {
